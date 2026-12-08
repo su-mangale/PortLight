@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: portlight
-          image: ghcr.io/su-mangale/portlight:20261208T182838Z-sha-797d375 # {"$imagepolicy": "portlight-system:portlight"}
+          image: ghcr.io/su-mangale/portlight:20261208T184646Z-sha-3a3d06c # {"$imagepolicy": "portlight-system:portlight"}
           imagePullPolicy: Always
           securityContext:
             runAsNonRoot: true
