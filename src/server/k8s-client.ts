@@ -2,6 +2,21 @@ import * as k8s from '@kubernetes/client-node';
 import jsyaml from 'js-yaml';
 import zlib from 'zlib';
 import { getDecryptedKubeConfig } from './cluster-vault';
+
+const K8S_NAME_RE = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/i;
+
+function assertValidK8sName(value: string, label = 'resource name'): string {
+  const trimmed = (value || '').trim();
+  if (!trimmed || trimmed.length > 253 || !K8S_NAME_RE.test(trimmed)) {
+    throw new Error(`Invalid Kubernetes ${label}: "${value}"`);
+  }
+  return trimmed;
+}
+
+function clampTailLines(tailLines: number): number {
+  if (!Number.isFinite(tailLines)) return 200;
+  return Math.max(1, Math.min(10000, Math.floor(tailLines)));
+}
 import {
   K8sPod,
   K8sDeployment,
@@ -1053,12 +1068,13 @@ export async function fetchHelmReleaseValues(
   name: string,
   namespace = 'default'
 ): Promise<string> {
+  const safeName = assertValidK8sName(name, 'release name');
   const clients = getClusterApiClients(clusterId);
   if (clients) {
     try {
       const res = await clients.coreApi.listNamespacedSecret({
         namespace,
-        labelSelector: `owner=helm,name=${name}`,
+        labelSelector: `owner=helm,name=${safeName}`,
       });
       if (res.items.length > 0) {
         const sorted = res.items.sort((a, b) => {
@@ -1109,17 +1125,18 @@ export async function rollbackHelmRelease(
   namespace: string,
   revision: number
 ): Promise<{ success: boolean; message: string }> {
+  const safeName = assertValidK8sName(name, 'release name');
   const clients = getClusterApiClients(clusterId);
   if (clients) {
     try {
-      const targetSecretName = `sh.helm.release.v1.${name}.v${revision}`;
+      const targetSecretName = `sh.helm.release.v1.${safeName}.v${revision}`;
       const targetSecret = await clients.coreApi.readNamespacedSecret({ name: targetSecretName, namespace });
       if (targetSecret && targetSecret.data?.release) {
         const decoded = decodeHelmSecret(targetSecret.data.release);
         if (decoded) {
           const allSecrets = await clients.coreApi.listNamespacedSecret({
             namespace,
-            labelSelector: `owner=helm,name=${name}`,
+            labelSelector: `owner=helm,name=${safeName}`,
           });
           const highestRev = allSecrets.items.reduce((max, s) => {
             const v = parseInt(s.metadata?.labels?.version || '0', 10);
@@ -1179,12 +1196,13 @@ export async function uninstallHelmRelease(
   name: string,
   namespace: string
 ): Promise<{ success: boolean; message: string }> {
+  const safeName = assertValidK8sName(name, 'release name');
   const clients = getClusterApiClients(clusterId);
   if (clients) {
     try {
       const res = await clients.coreApi.listNamespacedSecret({
         namespace,
-        labelSelector: `owner=helm,name=${name}`,
+        labelSelector: `owner=helm,name=${safeName}`,
       });
       for (const secret of res.items) {
         if (secret.metadata?.name) {
@@ -1557,6 +1575,7 @@ export async function fetchPodLogsContent(
   sinceSeconds?: number
 ): Promise<string> {
   const clients = getClusterApiClients(clusterId);
+  const safeTailLines = clampTailLines(tailLines);
 
   if (clients) {
     try {
@@ -1564,7 +1583,7 @@ export async function fetchPodLogsContent(
         name,
         namespace,
         container: container || undefined,
-        tailLines,
+        tailLines: safeTailLines,
         previous: previous || undefined,
         sinceSeconds: sinceSeconds || undefined,
         timestamps: true,
@@ -1619,7 +1638,8 @@ export async function fetchWorkloadLogsContent(
         labelSelector = Object.entries(matchLabels).map(([k, v]) => `${k}=${v}`).join(',');
       }
     } else if (norm.includes('job')) {
-      labelSelector = `job-name=${workloadName}`;
+      const safeJobName = assertValidK8sName(workloadName, 'job name');
+      labelSelector = `job-name=${safeJobName}`;
     }
 
     let podItems: k8s.V1Pod[] = [];
@@ -1645,6 +1665,7 @@ export async function fetchWorkloadLogsContent(
       return timeB - timeA;
     });
 
+    const safeTailLines = clampTailLines(tailLines);
     const targetPods = podItems.slice(0, 5);
     const logsPromises = targetPods.map(async (pod) => {
       const podName = pod.metadata?.name || 'unknown';
@@ -1653,7 +1674,7 @@ export async function fetchWorkloadLogsContent(
           name: podName,
           namespace,
           container: container || undefined,
-          tailLines,
+          tailLines: safeTailLines,
           previous: previous || undefined,
           sinceSeconds: sinceSeconds || undefined,
           timestamps: true,
@@ -2822,18 +2843,19 @@ export async function diagnosePodResource(
     throw new Error(`Cluster ${clusterId} not connected.`);
   }
 
+  const safePodName = assertValidK8sName(podName, 'pod name');
   let pod: k8s.V1Pod;
   try {
-    pod = await clients.coreApi.readNamespacedPod({ name: podName, namespace });
+    pod = await clients.coreApi.readNamespacedPod({ name: safePodName, namespace });
   } catch (err: any) {
-    throw new Error(`Failed to read pod ${podName}: ${err.message}`);
+    throw new Error(`Failed to read pod ${safePodName}: ${err.message}`);
   }
 
   let events: k8s.CoreV1Event[] = [];
   try {
     const evRes = await clients.coreApi.listNamespacedEvent({
       namespace,
-      fieldSelector: `involvedObject.name=${podName}`,
+      fieldSelector: `involvedObject.name=${safePodName}`,
     });
     events = evRes.items || [];
   } catch {

@@ -24,6 +24,7 @@ if (!globalRegistry.__portlight_port_forwards) {
   globalRegistry.__portlight_port_forwards = new Map<string, PortForwardInternal>();
 }
 
+const MAX_PORT_FORWARD_SESSIONS = 50;
 const sessionsMap = globalRegistry.__portlight_port_forwards;
 
 /**
@@ -71,6 +72,10 @@ export async function startPortForwardSession(
   clusterId: string,
   req: CreatePortForwardRequest
 ): Promise<PortForwardSession> {
+  if (sessionsMap.size >= MAX_PORT_FORWARD_SESSIONS) {
+    throw new Error(`Maximum active port-forward sessions (${MAX_PORT_FORWARD_SESSIONS}) reached. Stop an existing session first.`);
+  }
+
   const clients = getClusterApiClients(clusterId);
   if (!clients || !clients.kc) {
     throw new Error(`Cluster "${clusterId}" is not connected or credentials not found.`);

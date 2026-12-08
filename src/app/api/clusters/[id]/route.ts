@@ -4,9 +4,18 @@ import { logServer } from '@/server/logger';
 import { AUTH_COOKIE_NAME, verifySessionToken } from '@/server/jwt';
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const token = req.cookies.get(AUTH_COOKIE_NAME)?.value;
+  if (!token) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const session = await verifySessionToken(token);
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     const { id } = await params;
     const clusters = await getAllClustersAsync();
@@ -15,8 +24,9 @@ export async function GET(
       return NextResponse.json({ error: 'Cluster not found.' }, { status: 404 });
     }
     return NextResponse.json(cluster);
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster GET API] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
@@ -48,7 +58,8 @@ export async function DELETE(
     }
     logServer('Cluster', 'info', 'disconnect.ok', { id });
     return NextResponse.json({ success: true, message: `Cluster ${id} removed.` });
-  } catch (err: any) {
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster DELETE API] Error:', err);
+    return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -16,13 +16,35 @@ spec:
         app.kubernetes.io/name: portlight
     spec:
       serviceAccountName: portlight
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: portlight
           image: ghcr.io/su-mangale/portlight:20261208T182838Z-sha-797d375 # {"$imagepolicy": "portlight-system:portlight"}
           imagePullPolicy: Always
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 3000
               name: http
+          readinessProbe:
+            httpGet:
+              path: /login
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /login
+              port: 3000
+            initialDelaySeconds: 20
+            periodSeconds: 20
           env:
             - name: PORT
               value: "3000"

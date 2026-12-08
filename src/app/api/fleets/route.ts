@@ -42,8 +42,17 @@ const INITIAL_FLEETS: FleetInfo[] = [
 ];
 
 const fleetsStore = [...INITIAL_FLEETS];
+const MAX_FLEETS = 200;
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const token = req.cookies.get(AUTH_COOKIE_NAME)?.value;
+  if (!token) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const session = await verifySessionToken(token);
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
   return NextResponse.json(fleetsStore);
 }
 
@@ -64,6 +73,9 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (fleetsStore.length >= MAX_FLEETS) {
+      return NextResponse.json({ error: 'Fleet limit reached (max 200).' }, { status: 429 });
+    }
     const body = await req.json();
     const newFleet: FleetInfo = {
       ...body,

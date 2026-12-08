@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AUTH_COOKIE_NAME, verifySessionToken } from '@/server/jwt';
-import { deleteUser, updateUserCredentials } from '@/server/auth';
+import { authenticateCredentials, deleteUser, updateUserCredentials } from '@/server/auth';
 
 export async function DELETE(
   req: NextRequest,
@@ -56,6 +56,27 @@ export async function PATCH(
 
   try {
     const body = await req.json();
+
+    // Require currentPassword verification when changing password (prevents CWE-620 bypass on self-service)
+    if (typeof body?.password === 'string' && body.password.trim().length > 0) {
+      const isSelfUpdate = currentUser.username.toLowerCase() === decodedUsername.toLowerCase();
+      if (currentUser.role !== 'admin' || isSelfUpdate) {
+        if (typeof body?.currentPassword !== 'string' || body.currentPassword.length === 0) {
+          return NextResponse.json(
+            { error: 'Current password is required to change your password.' },
+            { status: 400 }
+          );
+        }
+        const verified = await authenticateCredentials(decodedUsername, body.currentPassword);
+        if (!verified.success) {
+          return NextResponse.json(
+            { error: 'Current password is incorrect.' },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
     const result = await updateUserCredentials(decodedUsername, body, currentUser);
 
     if (!result.success) {
@@ -63,8 +84,9 @@ export async function PATCH(
     }
 
     return NextResponse.json({ success: true, user: result.user });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Failed to process update.' }, { status: 500 });
+  } catch (err) {
+    console.error('[Users API] PATCH error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
