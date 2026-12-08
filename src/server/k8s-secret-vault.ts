@@ -176,81 +176,103 @@ export async function readKubeSecretKey(key: string): Promise<string | null> {
   }
 }
 
+let kubeSecretWriteChain: Promise<unknown> = Promise.resolve();
+
+function withKubeSecretWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = kubeSecretWriteChain.then(fn, fn);
+  kubeSecretWriteChain = next.catch(() => undefined);
+  return next;
+}
+
 export async function writeKubeSecretKeyDetailed(key: string, value: string): Promise<KubeSecretWriteResult> {
   const client = getCoreApi();
   if (!client) {
     return { ok: false, inCluster: false };
   }
 
-  const ns = getVaultNamespace();
-  const b64 = Buffer.from(value, 'utf-8').toString('base64');
+  return withKubeSecretWriteLock(async () => {
+    const ns = getVaultNamespace();
+    const b64 = Buffer.from(value, 'utf-8').toString('base64');
+    const maxConflictRetries = 4;
 
-  try {
-    let existingSecret: k8s.V1Secret | null = null;
-    try {
-      existingSecret = await withVaultTimeout(
-        client.readNamespacedSecret({ name: SECRET_NAME, namespace: ns }),
-        `read-before-write/${key}`
-      );
-    } catch (readErr: any) {
-      const code = getStatusCode(readErr);
-      if (code === 403) {
-        recordRbacForbidden(`write/${key}`, ns);
-        return { ok: false, inCluster: true, forbidden: true, error: getState().lastVaultError };
-      }
-      if (code !== 404) {
-        throw readErr;
-      }
-    }
+    for (let attempt = 1; attempt <= maxConflictRetries; attempt++) {
+      try {
+        let existingSecret: k8s.V1Secret | null = null;
+        try {
+          existingSecret = await withVaultTimeout(
+            client.readNamespacedSecret({ name: SECRET_NAME, namespace: ns }),
+            `read-before-write/${key}`
+          );
+        } catch (readErr: any) {
+          const code = getStatusCode(readErr);
+          if (code === 403) {
+            recordRbacForbidden(`write/${key}`, ns);
+            return { ok: false, inCluster: true, forbidden: true, error: getState().lastVaultError };
+          }
+          if (code !== 404) {
+            throw readErr;
+          }
+        }
 
-    if (existingSecret) {
-      const updatedData = { ...(existingSecret.data || {}), [key]: b64 };
-      await withVaultTimeout(
-        client.replaceNamespacedSecret({
-          name: SECRET_NAME,
-          namespace: ns,
-          body: {
-            ...existingSecret,
-            data: updatedData,
-          },
-        }),
-        `replace/${key}`
-      );
-    } else {
-      await withVaultTimeout(
-        client.createNamespacedSecret({
-          namespace: ns,
-          body: {
-            apiVersion: 'v1',
-            kind: 'Secret',
-            metadata: {
+        if (existingSecret) {
+          const updatedData = { ...(existingSecret.data || {}), [key]: b64 };
+          await withVaultTimeout(
+            client.replaceNamespacedSecret({
               name: SECRET_NAME,
               namespace: ns,
-              labels: {
-                'app.kubernetes.io/managed-by': 'portlight',
+              body: {
+                ...existingSecret,
+                data: updatedData,
               },
-            },
-            type: 'Opaque',
-            data: { [key]: b64 },
-          },
-        }),
-        `create/${key}`
-      );
+            }),
+            `replace/${key}`
+          );
+        } else {
+          await withVaultTimeout(
+            client.createNamespacedSecret({
+              namespace: ns,
+              body: {
+                apiVersion: 'v1',
+                kind: 'Secret',
+                metadata: {
+                  name: SECRET_NAME,
+                  namespace: ns,
+                  labels: {
+                    'app.kubernetes.io/managed-by': 'portlight',
+                  },
+                },
+                type: 'Opaque',
+                data: { [key]: b64 },
+              },
+            }),
+            `create/${key}`
+          );
+        }
+
+        clearRbacForbidden();
+        return { ok: true, inCluster: true };
+      } catch (err: any) {
+        const code = getStatusCode(err);
+        if (code === 403) {
+          recordRbacForbidden(`write/${key}`, ns);
+          return { ok: false, inCluster: true, forbidden: true, error: getState().lastVaultError };
+        }
+        if (code === 409 && attempt < maxConflictRetries) {
+          console.warn(
+            `[K8sSecretVault] 409 Conflict writing ${SECRET_NAME}/${key} (attempt ${attempt}/${maxConflictRetries}); retrying with latest resourceVersion.`
+          );
+          await new Promise((r) => setTimeout(r, 50 * attempt));
+          continue;
+        }
+        const errMsg = err?.message || String(err);
+        getState().lastVaultError = errMsg;
+        console.warn(`[K8sSecretVault] Could not write ${SECRET_NAME}/${key}:`, errMsg);
+        return { ok: false, inCluster: true, error: errMsg };
+      }
     }
 
-    clearRbacForbidden();
-    return { ok: true, inCluster: true };
-  } catch (err: any) {
-    const code = getStatusCode(err);
-    if (code === 403) {
-      recordRbacForbidden(`write/${key}`, ns);
-      return { ok: false, inCluster: true, forbidden: true, error: getState().lastVaultError };
-    }
-    const errMsg = err?.message || String(err);
-    getState().lastVaultError = errMsg;
-    console.warn(`[K8sSecretVault] Could not write ${SECRET_NAME}/${key}:`, errMsg);
-    return { ok: false, inCluster: true, error: errMsg };
-  }
+    return { ok: false, inCluster: true, error: 'Exceeded 409 Conflict retries writing Kubernetes Secret vault.' };
+  });
 }
 
 export async function writeKubeSecretKey(key: string, value: string): Promise<boolean> {

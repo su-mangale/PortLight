@@ -446,4 +446,100 @@ describe('Security Regression Suite', () => {
       assert.equal(usersRes.status, 403);
     });
   });
+
+  describe('Concurrency mutexes, K8s Secret 409 retry, and immutable build tags', () => {
+    it('serializes concurrent createNewUser writes without lost updates (src/server/auth.ts)', async () => {
+      fs.mkdirSync(portlightDir, { recursive: true, mode: 0o700 });
+      const adminHash = bcrypt.hashSync('admin-pass-123', 10);
+      fs.writeFileSync(
+        usersFile,
+        JSON.stringify([{ username: 'admin', hash: adminHash, role: 'admin' }], null, 2),
+        'utf-8'
+      );
+
+      const { createNewUser } = await import('../auth');
+      const [resA, resB] = await Promise.all([
+        createNewUser({ username: 'concurrent-a', password: 'password-a-123', role: 'operator' }),
+        createNewUser({ username: 'concurrent-b', password: 'password-b-123', role: 'viewer' }),
+      ]);
+
+      assert.equal(resA.success, true);
+      assert.equal(resB.success, true);
+
+      const persisted = JSON.parse(fs.readFileSync(usersFile, 'utf-8')) as Array<{ username: string }>;
+      const names = persisted.map((u) => u.username);
+      assert.ok(names.includes('concurrent-a'));
+      assert.ok(names.includes('concurrent-b'));
+    });
+
+    it('uses write mutex and atomic rename in cluster-vault.ts and retries 409 Conflict in k8s-secret-vault.ts', async () => {
+      const vaultSource = fs.readFileSync(
+        path.join(process.cwd(), 'src/server/cluster-vault.ts'),
+        'utf-8'
+      );
+      assert.ok(vaultSource.includes('withVaultWriteLock'));
+      assert.ok(vaultSource.includes('fs.renameSync('));
+
+      // Mock cachedCoreApi on globalThis to simulate a 409 Conflict followed by success
+      const g = globalThis as typeof globalThis & {
+        __portlightSecretVaultState?: {
+          cachedCoreApi: unknown;
+          initChecked: boolean;
+          rbacForbidden: boolean;
+          rbacCooldownUntil: number;
+          warnedRbac: boolean;
+          lastVaultError?: string;
+        };
+      };
+      const prevState = g.__portlightSecretVaultState;
+      let readCount = 0;
+      let replaceCount = 0;
+
+      g.__portlightSecretVaultState = {
+        cachedCoreApi: {
+          readNamespacedSecret: async () => {
+            readCount++;
+            return {
+              apiVersion: 'v1',
+              kind: 'Secret',
+              metadata: { name: 'portlight-vault', resourceVersion: String(readCount) },
+              data: {},
+            };
+          },
+          replaceNamespacedSecret: async () => {
+            replaceCount++;
+            if (replaceCount === 1) {
+              const conflictErr = new Error('Conflict') as Error & { statusCode?: number };
+              conflictErr.statusCode = 409;
+              throw conflictErr;
+            }
+            return {};
+          },
+        },
+        initChecked: true,
+        rbacForbidden: false,
+        rbacCooldownUntil: 0,
+        warnedRbac: false,
+      };
+
+      try {
+        const { writeKubeSecretKeyDetailed } = await import('../k8s-secret-vault');
+        const result = await writeKubeSecretKeyDetailed('test.json', '{"ok":true}');
+        assert.equal(result.ok, true);
+        assert.equal(readCount, 2);
+        assert.equal(replaceCount, 2);
+      } finally {
+        g.__portlightSecretVaultState = prevState;
+      }
+    });
+
+    it('does not push mutable :latest Docker tag in .github/workflows/_reusable-build.yml', () => {
+      const workflow = fs.readFileSync(
+        path.join(process.cwd(), '.github/workflows/_reusable-build.yml'),
+        'utf-8'
+      );
+      assert.equal(workflow.includes('value=latest'), false);
+      assert.ok(workflow.includes('type=raw,value=${{ steps.prep.outputs.tag }}'));
+    });
+  });
 });
