@@ -9,11 +9,23 @@ export interface UserSession {
 
 export const AUTH_COOKIE_NAME = 'portlight_session';
 
-// 32-character secret key for HMAC-SHA256
-const DEFAULT_SECRET = 'portlight-super-secure-jwt-auth-secret-32chars!';
-const SECRET_KEY = new TextEncoder().encode(
-  process.env.PORTLIGHT_AUTH_SECRET || DEFAULT_SECRET
-);
+// Per-process CSPRNG fallback when PORTLIGHT_AUTH_SECRET is unset (Edge & Node compatible).
+const globalForJwt = globalThis as typeof globalThis & {
+  __portlightJwtSecret?: Uint8Array;
+};
+
+function getSecretKey(): Uint8Array {
+  const envSecret = process.env.PORTLIGHT_AUTH_SECRET;
+  if (envSecret && envSecret.length > 0) {
+    return new TextEncoder().encode(envSecret);
+  }
+  if (!globalForJwt.__portlightJwtSecret) {
+    const bytes = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(bytes);
+    globalForJwt.__portlightJwtSecret = bytes;
+  }
+  return globalForJwt.__portlightJwtSecret;
+}
 
 /**
  * Creates a signed JWT session token valid for 12 hours.
@@ -28,7 +40,7 @@ export async function createSessionToken(user: UserSession): Promise<string> {
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime('12h')
-    .sign(SECRET_KEY);
+    .sign(getSecretKey());
 }
 
 /**
@@ -37,7 +49,7 @@ export async function createSessionToken(user: UserSession): Promise<string> {
  */
 export async function verifySessionToken(token: string): Promise<UserSession | null> {
   try {
-    const { payload } = await jwtVerify(token, SECRET_KEY);
+    const { payload } = await jwtVerify(token, getSecretKey());
     return {
       username: payload.username as string,
       role: (payload.role as 'admin' | 'operator' | 'viewer') || 'viewer',

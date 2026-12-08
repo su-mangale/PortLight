@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { FleetInfo } from '@/shared/types/fleet.types';
+import { AUTH_COOKIE_NAME, verifySessionToken } from '@/server/jwt';
 
 const INITIAL_FLEETS: FleetInfo[] = [
   {
@@ -47,6 +48,21 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const token = req.cookies.get(AUTH_COOKIE_NAME)?.value;
+  if (!token) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const session = await verifySessionToken(token);
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  if (session.role === 'viewer') {
+    return NextResponse.json(
+      { error: 'Forbidden: viewer role cannot create fleets.' },
+      { status: 403 }
+    );
+  }
+
   try {
     const body = await req.json();
     const newFleet: FleetInfo = {

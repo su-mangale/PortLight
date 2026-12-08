@@ -19,6 +19,7 @@ import {
   getClusterApiClients,
 } from './k8s-client';
 import { readKubeSecretKey, writeKubeSecretKey } from './k8s-secret-vault';
+import { validateOutboundUrl } from './ssrf-guard';
 
 const VAULT_DIR = path.join(process.cwd(), '.portlight');
 const LOCAL_AI_CONFIG_PATH = path.join(VAULT_DIR, 'ai-config.json');
@@ -102,24 +103,73 @@ const DEFAULT_MODELS: Record<AiProviderType, string> = {
   'openai-compatible': 'llama-3.1-8b-instruct',
 };
 
-function getEncryptionSecret(): string {
-  if (process.env.PORTLIGHT_ENCRYPTION_KEY) return process.env.PORTLIGHT_ENCRYPTION_KEY;
-  if (process.env.PORTLIGHT_AUTH_SECRET) return process.env.PORTLIGHT_AUTH_SECRET;
-  try {
-    const envPath = path.join(process.cwd(), '.env.local');
-    if (fs.existsSync(envPath)) {
-      const content = fs.readFileSync(envPath, 'utf-8');
-      const match = content.match(/^PORTLIGHT_AUTH_SECRET=(.+)$/m);
-      if (match?.[1]) return match[1].trim();
-    }
-  } catch {
-    // Non-fatal
-  }
-  return 'portlight-default-cluster-vault-secret-key-32chars!';
-}
+const globalAiVaultState = globalThis as typeof globalThis & {
+  __portlightAiVaultKey?: Buffer;
+  __portlightAiVaultKeyWarned?: boolean;
+};
 
 function getDerivedKey(): Buffer {
-  return crypto.scryptSync(getEncryptionSecret(), 'portlight-ai-vault-salt-v1', 32);
+  let secret = process.env.PORTLIGHT_ENCRYPTION_KEY || process.env.PORTLIGHT_AUTH_SECRET;
+  if (!secret) {
+    try {
+      const envPath = path.join(process.cwd(), '.env.local');
+      if (fs.existsSync(envPath)) {
+        const content = fs.readFileSync(envPath, 'utf-8');
+        const match =
+          content.match(/^PORTLIGHT_ENCRYPTION_KEY=(.+)$/m) ||
+          content.match(/^PORTLIGHT_AUTH_SECRET=(.+)$/m);
+        if (match?.[1]) {
+          secret = match[1].trim();
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  if (secret) {
+    return crypto.createHash('sha256').update(secret).digest();
+  }
+  if (!globalAiVaultState.__portlightAiVaultKey) {
+    globalAiVaultState.__portlightAiVaultKey = crypto.randomBytes(32);
+    if (!globalAiVaultState.__portlightAiVaultKeyWarned) {
+      globalAiVaultState.__portlightAiVaultKeyWarned = true;
+      console.warn(
+        '[Portlight][AI] PORTLIGHT_ENCRYPTION_KEY is not set; generated ephemeral per-process AI vault key.'
+      );
+    }
+  }
+  return globalAiVaultState.__portlightAiVaultKey;
+}
+
+function validateAiEndpointUrl(rawUrl: string, provider: AiProviderType): string {
+  const providerStr = provider as string;
+  const allowPrivate =
+    providerStr === 'ollama' || process.env.PORTLIGHT_ALLOW_PRIVATE_ENDPOINTS === 'true';
+  const allowHttp =
+    providerStr === 'ollama' ||
+    (provider === 'openai-compatible' && process.env.PORTLIGHT_ALLOW_PRIVATE_ENDPOINTS === 'true');
+  const parsed = validateOutboundUrl(rawUrl, { allowPrivate, allowHttp });
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+async function resolveSafeStoredApiKey(
+  inputApiKey: string | undefined,
+  provider: AiProviderType,
+  requestedBaseUrl: string | undefined
+): Promise<string> {
+  const direct = inputApiKey?.trim() || '';
+  if (direct) return direct;
+
+  const stored = await readStoredAiConfig();
+  if (!stored?.apiKeyEncrypted) return '';
+
+  const normalizedRequested = (requestedBaseUrl || '').trim().replace(/\/+$/, '');
+  const normalizedStored = (stored.baseUrl || '').trim().replace(/\/+$/, '');
+  if (stored.provider !== provider || normalizedRequested !== normalizedStored) {
+    return '';
+  }
+
+  return decryptApiKey(stored.apiKeyEncrypted);
 }
 
 function encryptApiKey(plainText: string): string {
@@ -234,11 +284,14 @@ export async function saveAiSettings(input: SaveAiSettingsInput): Promise<AiDiag
     apiKeyEncrypted = encryptApiKey(input.apiKey.trim());
   }
 
+  const rawBaseUrl = input.baseUrl !== undefined ? input.baseUrl.trim() : existing?.baseUrl || '';
+  const validatedBaseUrl = rawBaseUrl ? validateAiEndpointUrl(rawBaseUrl, provider) : '';
+
   const next: StoredAiConfig = {
     enabled: true,
     provider,
     model,
-    baseUrl: input.baseUrl !== undefined ? input.baseUrl.trim() : existing?.baseUrl || '',
+    baseUrl: validatedBaseUrl,
     apiKeyEncrypted,
     updatedAt: new Date().toISOString(),
   };
@@ -389,13 +442,14 @@ async function invokeLlmRaw(
 
   try {
     if (cfg.provider === 'openai' || cfg.provider === 'openai-compatible') {
-      const baseUrl =
+      const rawBaseUrl =
         cfg.provider === 'openai'
           ? (cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
           : (cfg.baseUrl || '').replace(/\/+$/, '');
-      if (!baseUrl) {
+      if (!rawBaseUrl) {
         throw new Error('Base URL is required for OpenAI-Compatible endpoints.');
       }
+      const baseUrl = validateAiEndpointUrl(rawBaseUrl, cfg.provider);
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -455,7 +509,10 @@ async function invokeLlmRaw(
     }
 
     if (cfg.provider === 'anthropic') {
-      const endpoint = (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+      const endpoint = validateAiEndpointUrl(
+        (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
+        cfg.provider
+      );
       logAi('info', 'llm.request.start', {
         provider: cfg.provider,
         model: cfg.model,
@@ -507,7 +564,10 @@ async function invokeLlmRaw(
 
     // Google Gemini API
     const modelId = cfg.model.replace(/^models\//, '');
-    const endpointBase = (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
+    const endpointBase = validateAiEndpointUrl(
+      (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
+      cfg.provider
+    );
     logAi('info', 'llm.request.start', {
       provider: cfg.provider,
       model: modelId,
@@ -628,13 +688,14 @@ async function invokeLlmChatRaw(
 
   try {
     if (cfg.provider === 'openai' || cfg.provider === 'openai-compatible') {
-      const baseUrl =
+      const rawBaseUrl =
         cfg.provider === 'openai'
           ? (cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
           : (cfg.baseUrl || '').replace(/\/+$/, '');
-      if (!baseUrl) {
+      if (!rawBaseUrl) {
         throw new Error('Base URL is required for OpenAI-Compatible endpoints.');
       }
+      const baseUrl = validateAiEndpointUrl(rawBaseUrl, cfg.provider);
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
@@ -674,7 +735,10 @@ async function invokeLlmChatRaw(
     }
 
     if (cfg.provider === 'anthropic') {
-      const endpoint = (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+      const endpoint = validateAiEndpointUrl(
+        (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
+        cfg.provider
+      );
       logAi('info', 'chat.request.start', {
         provider: cfg.provider,
         model: cfg.model,
@@ -714,7 +778,10 @@ async function invokeLlmChatRaw(
 
     // Google Gemini API
     const modelId = cfg.model.replace(/^models\//, '');
-    const endpointBase = (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
+    const endpointBase = validateAiEndpointUrl(
+      (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
+      cfg.provider
+    );
     logAi('info', 'chat.request.start', {
       provider: cfg.provider,
       model: modelId,
@@ -837,13 +904,7 @@ export async function listProviderModels(input: {
   const timer = setTimeout(() => controller.abort(), 15000);
 
   try {
-    let resolvedKey = input.apiKey?.trim() || '';
-    if (!resolvedKey) {
-      const stored = await readStoredAiConfig();
-      if (stored?.apiKeyEncrypted) {
-        resolvedKey = decryptApiKey(stored.apiKeyEncrypted);
-      }
-    }
+    const resolvedKey = await resolveSafeStoredApiKey(input.apiKey, input.provider, input.baseUrl);
 
     if (!resolvedKey && input.provider !== 'openai-compatible') {
       return {
@@ -854,7 +915,10 @@ export async function listProviderModels(input: {
     }
 
     if (input.provider === 'gemini') {
-      const endpointBase = (input.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
+      const endpointBase = validateAiEndpointUrl(
+        (input.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
+        input.provider
+      );
       logAi('info', 'models.list.start', { provider: 'gemini', host: getSafeHost(endpointBase) });
       const res = await fetch(
         `${endpointBase}/v1beta/models?key=${encodeURIComponent(resolvedKey)}&pageSize=100`,
@@ -907,7 +971,10 @@ export async function listProviderModels(input: {
     }
 
     if (input.provider === 'anthropic') {
-      const endpointBase = (input.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+      const endpointBase = validateAiEndpointUrl(
+        (input.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
+        input.provider
+      );
       logAi('info', 'models.list.start', { provider: 'anthropic', host: getSafeHost(endpointBase) });
       const res = await fetch(`${endpointBase}/v1/models?limit=100`, {
         signal: controller.signal,
@@ -936,17 +1003,18 @@ export async function listProviderModels(input: {
     }
 
     // OpenAI & OpenAI-Compatible
-    const endpointBase =
+    const rawEndpointBase =
       input.provider === 'openai'
         ? (input.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
         : (input.baseUrl || '').replace(/\/+$/, '');
-    if (!endpointBase) {
+    if (!rawEndpointBase) {
       return {
         success: false,
         models: [],
         error: 'Base URL is required for OpenAI-Compatible endpoints.',
       };
     }
+    const endpointBase = validateAiEndpointUrl(rawEndpointBase, input.provider);
 
     logAi('info', 'models.list.start', { provider: input.provider, host: getSafeHost(endpointBase) });
     const headers: Record<string, string> = {};
@@ -1015,13 +1083,7 @@ export async function testAiConnection(input: {
 }): Promise<{ success: boolean; latencyMs: number; model: string; error?: string }> {
   const startedAt = Date.now();
   try {
-    let resolvedKey = input.apiKey?.trim() || '';
-    if (!resolvedKey) {
-      const stored = await readStoredAiConfig();
-      if (stored?.apiKeyEncrypted) {
-        resolvedKey = decryptApiKey(stored.apiKeyEncrypted);
-      }
-    }
+    const resolvedKey = await resolveSafeStoredApiKey(input.apiKey, input.provider, input.baseUrl);
 
     if (!resolvedKey && input.provider !== 'openai-compatible') {
       return {

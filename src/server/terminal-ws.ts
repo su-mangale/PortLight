@@ -50,6 +50,29 @@ export function attachTerminalWebSocket(server: http.Server): void {
   console.log('[TerminalWS] Attached interactive WebSocket terminal handler to HTTP server.');
 }
 
+function isAllowedWsOrigin(req: http.IncomingMessage): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return false;
+
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return false;
+  }
+
+  const allowedOrigins = (process.env.PORTLIGHT_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (allowedOrigins.includes(originUrl.origin)) {
+    return true;
+  }
+
+  const hostHeader = req.headers.host;
+  return Boolean(hostHeader && originUrl.host === hostHeader);
+}
+
 async function handleUpgrade(
   req: http.IncomingMessage,
   socket: net.Socket,
@@ -72,6 +95,12 @@ async function handleUpgrade(
       return;
     }
 
+    if (!isAllowedWsOrigin(req)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     // Authenticate session from HTTP cookie
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[AUTH_COOKIE_NAME];
@@ -79,6 +108,12 @@ async function handleUpgrade(
 
     if (!session) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (session.role === 'viewer' || (shellMatch && session.role !== 'admin')) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -442,7 +477,7 @@ async function handleClusterShellSession(clientWs: WebSocket, clusterId: string)
 
   if (!podExistsAndRunning) {
     clientWs.send(`\x1b[33m⏳ Provisioning persistent KubeConsole pod "${podName}"...\x1b[0m\r\n`);
-    const shellImage = process.env.PORTLIGHT_SHELL_IMAGE || 'bitnami/kubectl:latest';
+    const shellImage = process.env.PORTLIGHT_SHELL_IMAGE || 'registry.k8s.io/kubectl:v1.31.4';
 
     try {
       await coreV1.createNamespacedPod({
@@ -465,7 +500,10 @@ async function handleClusterShellSession(clientWs: WebSocket, clusterId: string)
                 image: shellImage,
                 command: ['/bin/sh', '-c', 'while true; do sleep 3600; done'],
                 securityContext: {
-                  runAsUser: 0,
+                  allowPrivilegeEscalation: false,
+                  capabilities: {
+                    drop: ['ALL'],
+                  },
                 },
                 resources: {
                   requests: { cpu: '20m', memory: '32Mi' },

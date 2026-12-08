@@ -41,6 +41,11 @@ export interface AuditLogEntry {
 
 const VAULT_DIR = path.join(process.cwd(), '.portlight');
 const AUDIT_FILE = path.join(VAULT_DIR, 'audit.jsonl');
+const MAX_AUDIT_READ_BYTES = 2 * 1024 * 1024; // 2 MiB tail cap
+
+function sanitizeAuditField(value: string): string {
+  return value.replace(/\p{Cc}/gu, ' ').trim();
+}
 
 function ensureDir() {
   if (!fs.existsSync(VAULT_DIR)) {
@@ -81,11 +86,22 @@ export function parseUserAgent(ua?: string): string {
  */
 export async function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): Promise<AuditLogEntry> {
   ensureDir();
+  const rawDevice = entry.device || (entry.userAgent ? parseUserAgent(entry.userAgent) : 'Web Console (Desktop)');
   const fullEntry: AuditLogEntry = {
     id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     timestamp: new Date().toISOString(),
     ...entry,
-    device: entry.device || (entry.userAgent ? parseUserAgent(entry.userAgent) : 'Web Console (Desktop)'),
+    clusterId: sanitizeAuditField(entry.clusterId),
+    user: sanitizeAuditField(entry.user),
+    action: sanitizeAuditField(String(entry.action)),
+    resourceType: sanitizeAuditField(entry.resourceType),
+    resourceName: sanitizeAuditField(entry.resourceName),
+    namespace: sanitizeAuditField(entry.namespace),
+    details: entry.details !== undefined ? sanitizeAuditField(entry.details) : undefined,
+    errorMessage: entry.errorMessage !== undefined ? sanitizeAuditField(entry.errorMessage) : undefined,
+    ip: entry.ip !== undefined ? sanitizeAuditField(entry.ip) : undefined,
+    device: sanitizeAuditField(rawDevice),
+    userAgent: entry.userAgent !== undefined ? sanitizeAuditField(entry.userAgent) : undefined,
   };
 
   try {
@@ -112,7 +128,22 @@ export async function getAuditLogs(clusterId?: string, limit = 100): Promise<Aud
   }
 
   try {
-    const content = fs.readFileSync(AUDIT_FILE, 'utf-8');
+    const stats = fs.statSync(AUDIT_FILE);
+    let content: string;
+    if (stats.size <= MAX_AUDIT_READ_BYTES) {
+      content = fs.readFileSync(AUDIT_FILE, 'utf-8');
+    } else {
+      const fd = fs.openSync(AUDIT_FILE, 'r');
+      try {
+        const buffer = Buffer.alloc(MAX_AUDIT_READ_BYTES);
+        const bytesRead = fs.readSync(fd, buffer, 0, MAX_AUDIT_READ_BYTES, stats.size - MAX_AUDIT_READ_BYTES);
+        const rawTail = buffer.toString('utf-8', 0, bytesRead);
+        const firstNewline = rawTail.indexOf('\n');
+        content = firstNewline >= 0 ? rawTail.slice(firstNewline + 1) : rawTail;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
     const lines = content.trim().split('\n').filter(Boolean);
     const logs: AuditLogEntry[] = [];
 

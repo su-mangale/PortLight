@@ -13,6 +13,10 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  if (currentUser.role !== 'admin') {
+    return NextResponse.json({ error: 'Forbidden: administrator access required.' }, { status: 403 });
+  }
+
   const users = getAllUsersSanitized();
   return NextResponse.json({ users });
 }

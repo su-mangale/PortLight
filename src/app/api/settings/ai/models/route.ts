@@ -14,6 +14,12 @@ export async function POST(req: NextRequest) {
   if (!user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
+  if (user.role === 'viewer') {
+    return NextResponse.json(
+      { error: 'Forbidden: viewer role cannot configure AI provider models.' },
+      { status: 403 }
+    );
+  }
 
   try {
     const body = await req.json();
