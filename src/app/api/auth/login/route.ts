@@ -20,14 +20,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Resolve client identifier and device metadata
-    const ip =
-      req.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
-      req.headers.get('x-real-ip') ||
-      '127.0.0.1';
+    // Resolve client identifier and device metadata (trust proxy headers only when explicitly enabled)
+    const trustProxy = process.env.PORTLIGHT_TRUST_PROXY === 'true';
+    const ip = trustProxy
+      ? req.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
+        req.headers.get('x-real-ip') ||
+        'direct'
+      : (req as { ip?: string }).ip || 'direct';
     const ua = req.headers.get('user-agent') || '';
     const device = parseUserAgent(ua);
-    const rateLimitKey = `${ip}:${username.trim()}`;
+    const rateLimitKey = `${ip}:${username.trim().toLowerCase()}`;
 
     // Check rate limit
     const rateCheck = checkRateLimit(rateLimitKey);

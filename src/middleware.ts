@@ -8,6 +8,22 @@ const PUBLIC_API_PATHS = [
   '/api/auth/logout',
 ];
 
+function sanitizeLogValue(value: string): string {
+  return value.replace(/\p{Cc}/gu, '');
+}
+
+function getSafeCallbackPath(rawCallback: string | null): string {
+  if (
+    rawCallback &&
+    rawCallback.startsWith('/') &&
+    !rawCallback.startsWith('//') &&
+    !rawCallback.startsWith('/\\')
+  ) {
+    return rawCallback;
+  }
+  return '/clusters';
+}
+
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
@@ -31,15 +47,19 @@ export async function middleware(req: NextRequest) {
   // - If unauthenticated, allow viewing login page
   if (pathname === '/login') {
     if (user) {
-      const callbackUrl = req.nextUrl.searchParams.get('callbackUrl') || '/clusters';
-      return NextResponse.redirect(new URL(callbackUrl, req.url));
+      const callbackUrl = getSafeCallbackPath(req.nextUrl.searchParams.get('callbackUrl'));
+      const targetUrl = new URL(callbackUrl, req.url);
+      if (targetUrl.origin !== req.nextUrl.origin) {
+        return NextResponse.redirect(new URL('/clusters', req.url));
+      }
+      return NextResponse.redirect(targetUrl);
     }
     return NextResponse.next();
   }
 
   // 4. Public auth API routes
   if (PUBLIC_API_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
-    console.info(`[Portlight][API] ${new Date().toISOString()} ${req.method} ${pathname} user=${user?.username || 'anonymous'}`);
+    console.info(`[Portlight][API] ${new Date().toISOString()} ${req.method} ${sanitizeLogValue(pathname)} user=${sanitizeLogValue(user?.username || 'anonymous')}`);
     return NextResponse.next();
   }
 
@@ -65,7 +85,7 @@ export async function middleware(req: NextRequest) {
     (req.method !== 'GET' || pathname.startsWith('/api/settings/') || pathname.includes('/diagnose'))
   ) {
     console.info(
-      `[Portlight][API] ${new Date().toISOString()} ${req.method} ${pathname} user=${user.username} role=${user.role}`
+      `[Portlight][API] ${new Date().toISOString()} ${req.method} ${sanitizeLogValue(pathname)} user=${sanitizeLogValue(user.username)} role=${user.role}`
     );
   }
 

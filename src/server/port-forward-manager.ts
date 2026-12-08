@@ -27,7 +27,7 @@ if (!globalRegistry.__portlight_port_forwards) {
 const sessionsMap = globalRegistry.__portlight_port_forwards;
 
 /**
- * Checks whether a specific TCP port is free on 0.0.0.0
+ * Checks whether a specific TCP port is free on 127.0.0.1
  */
 function testPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -36,7 +36,7 @@ function testPortAvailable(port: number): Promise<boolean> {
     srv.once('listening', () => {
       srv.close(() => resolve(true));
     });
-    srv.listen(port, '0.0.0.0');
+    srv.listen(port, '127.0.0.1');
   });
 }
 
@@ -52,7 +52,7 @@ async function findAvailablePort(preferredPort?: number): Promise<number> {
 
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
-    srv.listen(0, '0.0.0.0', () => {
+    srv.listen(0, '127.0.0.1', () => {
       const addr = srv.address();
       const port = typeof addr === 'object' && addr ? addr.port : 0;
       srv.close((err) => {
@@ -195,9 +195,9 @@ export async function startPortForwardSession(
     session.errorMessage = err.message || 'Port-forward server failure';
   });
 
-  // Start listening on 0.0.0.0
+  // Start listening on 127.0.0.1
   await new Promise<void>((resolve, reject) => {
-    server.listen(localPort, '0.0.0.0', () => {
+    server.listen(localPort, '127.0.0.1', () => {
       resolve();
     });
     server.once('error', reject);

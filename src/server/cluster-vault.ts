@@ -9,6 +9,7 @@ import {
   writeKubeSecretKeyDetailed,
   isKubeSecretRbacCooldown,
 } from './k8s-secret-vault';
+import { validateOutboundUrl } from './ssrf-guard';
 
 const STORE_DIR = path.join(process.cwd(), '.portlight');
 const STORE_FILE = path.join(STORE_DIR, 'clusters.json');
@@ -60,6 +61,11 @@ export interface SanitizedClusterInfo {
   createdAt: string;
 }
 
+const globalVaultState = globalThis as typeof globalThis & {
+  __portlightClusterVaultKey?: Buffer;
+  __portlightClusterVaultKeyWarned?: boolean;
+};
+
 function getEncryptionKey(): Buffer {
   if (!process.env.PORTLIGHT_ENCRYPTION_KEY && !process.env.PORTLIGHT_AUTH_SECRET) {
     try {
@@ -86,9 +92,20 @@ function getEncryptionKey(): Buffer {
   }
   const rawKey =
     process.env.PORTLIGHT_ENCRYPTION_KEY ||
-    process.env.PORTLIGHT_AUTH_SECRET ||
-    'portlight-default-cluster-vault-secret-key-32chars!';
-  return crypto.createHash('sha256').update(rawKey).digest();
+    process.env.PORTLIGHT_AUTH_SECRET;
+  if (rawKey) {
+    return crypto.createHash('sha256').update(rawKey).digest();
+  }
+  if (!globalVaultState.__portlightClusterVaultKey) {
+    globalVaultState.__portlightClusterVaultKey = crypto.randomBytes(32);
+    if (!globalVaultState.__portlightClusterVaultKeyWarned) {
+      globalVaultState.__portlightClusterVaultKeyWarned = true;
+      console.warn(
+        '[ClusterVault] PORTLIGHT_ENCRYPTION_KEY is not set; generated ephemeral per-process encryption key.'
+      );
+    }
+  }
+  return globalVaultState.__portlightClusterVaultKey;
 }
 
 function encryptPayload(payload: EncryptedVaultPayload): { ciphertext: string; iv: string; tag: string } {
@@ -106,26 +123,16 @@ function encryptPayload(payload: EncryptedVaultPayload): { ciphertext: string; i
 }
 
 function decryptPayload(ciphertext: string, ivHex: string, tagHex: string): EncryptedVaultPayload | null {
-  const keysToTry = [
-    getEncryptionKey(),
-    crypto.createHash('sha256').update('portlight-default-cluster-vault-secret-key-32chars!').digest(),
-    crypto.createHash('sha256').update('portlight-super-secure-jwt-auth-secret-32chars!').digest(),
-  ];
-
-  for (const key of keysToTry) {
-    try {
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-      let dec = decipher.update(ciphertext, 'hex', 'utf8');
-      dec += decipher.final('utf8');
-      return JSON.parse(dec);
-    } catch {
-      // try next candidate key
-    }
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    let dec = decipher.update(ciphertext, 'hex', 'utf8');
+    dec += decipher.final('utf8');
+    return JSON.parse(dec);
+  } catch {
+    console.error('[ClusterVault] Failed to decrypt cluster payload with configured vault key.');
+    return null;
   }
-
-  console.error('[ClusterVault] Failed to decrypt cluster payload with available vault keys.');
-  return null;
 }
 
 function ensureStoreDir(): void {
@@ -302,6 +309,10 @@ export function buildKubeConfig(payload: {
       (current as any).skipTLSVerify = true;
     }
     serverUrl = current?.server;
+    if (!serverUrl) {
+      throw new Error('Kubeconfig does not specify a valid cluster server URL.');
+    }
+    validateOutboundUrl(serverUrl, { allowPrivate: true, allowHttp: true });
   } else {
     throw new Error('A valid Kubeconfig YAML file or text is required to connect to the cluster.');
   }

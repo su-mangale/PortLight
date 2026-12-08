@@ -341,6 +341,19 @@ export async function GET(
     if (segment0 === 'resources' && resource.length >= 4 && resource[3] === 'yaml') {
       const type = resource[1];
       const name = resource[2];
+      const lowerType = type?.toLowerCase();
+      if (lowerType === 'secrets' || lowerType === 'secret') {
+        const session = await extractSession(req);
+        if (!session) {
+          return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+        if (session.role === 'viewer') {
+          return NextResponse.json(
+            { error: 'Forbidden: viewers cannot read raw Secret YAML.' },
+            { status: 403 }
+          );
+        }
+      }
       const yaml = await fetchResourceYamlContent(clusterId, type, name, namespace || 'default');
       return NextResponse.json({ yaml });
     }
@@ -518,6 +531,12 @@ export async function POST(
     const session = await extractSession(req);
     if (!session) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    }
+    if (session.role === 'viewer') {
+      return NextResponse.json(
+        { success: false, error: 'Forbidden: viewer role is read-only.' },
+        { status: 403 }
+      );
     }
     const user = session.username;
 
@@ -942,6 +961,12 @@ export async function PUT(
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    if (session.role === 'viewer') {
+      return NextResponse.json(
+        { error: 'Forbidden: viewer role is read-only.' },
+        { status: 403 }
+      );
+    }
     const user = session.username;
 
     // Update Resource YAML: /resources/[type]/[name]/yaml
@@ -981,6 +1006,12 @@ export async function DELETE(
     const session = await extractSession(req);
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    if (session.role === 'viewer') {
+      return NextResponse.json(
+        { error: 'Forbidden: viewer role is read-only.' },
+        { status: 403 }
+      );
     }
     const user = session.username;
     const url = new URL(req.url);

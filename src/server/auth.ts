@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { UserSession } from './jwt';
@@ -92,26 +93,37 @@ export function readStoredUsers(): StoredUser[] {
 
   ensureStoreDir();
   const defaultUsername = process.env.PORTLIGHT_ADMIN_USER || 'admin';
-  const defaultPassword = process.env.PORTLIGHT_ADMIN_PASSWORD || 'admin123';
-  const salt = bcrypt.genSaltSync(10);
-  const hash = bcrypt.hashSync(defaultPassword, salt);
-  const fallbackAdmin: StoredUser = {
-    username: defaultUsername,
-    hash,
-    role: 'admin',
-    displayName: 'Cluster Administrator',
-    createdAt: new Date().toISOString(),
+
+  const createBootstrapAdmin = (): StoredUser => {
+    const envPassword = process.env.PORTLIGHT_ADMIN_PASSWORD;
+    let bootstrapPassword = envPassword;
+    if (!bootstrapPassword) {
+      bootstrapPassword = crypto.randomBytes(18).toString('base64url').slice(0, 24);
+      console.warn(
+        `[Portlight Auth] PORTLIGHT_ADMIN_PASSWORD is not set. Generated one-time bootstrap password for "${defaultUsername}": ${bootstrapPassword}`
+      );
+    }
+    const salt = bcrypt.genSaltSync(10);
+    const hash = bcrypt.hashSync(bootstrapPassword, salt);
+    return {
+      username: defaultUsername,
+      hash,
+      role: 'admin',
+      displayName: 'Cluster Administrator',
+      createdAt: new Date().toISOString(),
+    };
   };
 
   try {
     if (!fs.existsSync(USERS_FILE)) {
+      const bootstrapAdmin = createBootstrapAdmin();
       try {
-        fs.writeFileSync(USERS_FILE, JSON.stringify([fallbackAdmin], null, 2), 'utf-8');
+        fs.writeFileSync(USERS_FILE, JSON.stringify([bootstrapAdmin], null, 2), 'utf-8');
       } catch (err) {
         console.warn('[Portlight Auth] Failed to write initial users.json to disk (filesystem may be read-only):', err);
       }
-      cache.cachedUsers = [fallbackAdmin];
-      return [fallbackAdmin];
+      cache.cachedUsers = [bootstrapAdmin];
+      return [bootstrapAdmin];
     }
 
     const raw = fs.readFileSync(USERS_FILE, 'utf-8');
@@ -120,11 +132,17 @@ export function readStoredUsers(): StoredUser[] {
       cache.cachedUsers = parsed;
       return parsed;
     }
-    cache.cachedUsers = [fallbackAdmin];
-    return [fallbackAdmin];
+    const bootstrapAdmin = createBootstrapAdmin();
+    cache.cachedUsers = [bootstrapAdmin];
+    return [bootstrapAdmin];
   } catch (err) {
-    console.warn('[Portlight Auth] Error reading users.json from disk, falling back to in-memory admin:', err);
-    return cache.cachedUsers || [fallbackAdmin];
+    console.warn('[Portlight Auth] Error reading users.json from disk, falling back to cached/bootstrap admin:', err);
+    if (cache.cachedUsers && cache.cachedUsers.length > 0) {
+      return cache.cachedUsers;
+    }
+    const bootstrapAdmin = createBootstrapAdmin();
+    cache.cachedUsers = [bootstrapAdmin];
+    return [bootstrapAdmin];
   }
 }
 
@@ -152,11 +170,28 @@ export function writeStoredUsers(users: StoredUser[]): void {
 interface RateLimitRecord {
   count: number;
   lockedUntil: number;
+  lastAttemptAt: number;
 }
 
 const failedAttempts = new Map<string, RateLimitRecord>();
 const MAX_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_FAILED_ATTEMPTS_ENTRIES = 5000;
+
+function pruneFailedAttempts(now: number): void {
+  for (const [k, rec] of failedAttempts.entries()) {
+    const lockoutExpired = rec.lockedUntil > 0 && rec.lockedUntil <= now;
+    const staleAttempt = rec.lockedUntil === 0 && now - rec.lastAttemptAt > LOCKOUT_DURATION_MS;
+    if (lockoutExpired || staleAttempt) {
+      failedAttempts.delete(k);
+    }
+  }
+  while (failedAttempts.size >= MAX_FAILED_ATTEMPTS_ENTRIES) {
+    const oldestKey = failedAttempts.keys().next().value;
+    if (oldestKey === undefined) break;
+    failedAttempts.delete(oldestKey);
+  }
+}
 
 /**
  * Check whether an IP/username is currently rate-limited.
@@ -170,6 +205,10 @@ export function checkRateLimit(key: string): { allowed: boolean; retryAfter?: nu
     return { allowed: false, retryAfter };
   }
 
+  if (record && record.lockedUntil > 0 && record.lockedUntil <= now) {
+    failedAttempts.delete(key);
+  }
+
   return { allowed: true };
 }
 
@@ -178,8 +217,18 @@ export function checkRateLimit(key: string): { allowed: boolean; retryAfter?: nu
  */
 export function recordFailedAttempt(key: string): { locked: boolean; retryAfter?: number } {
   const now = Date.now();
-  const record = failedAttempts.get(key) || { count: 0, lockedUntil: 0 };
+  const existing = failedAttempts.get(key);
+  if (existing && existing.lockedUntil > 0 && existing.lockedUntil <= now) {
+    failedAttempts.delete(key);
+  }
+
+  if (!failedAttempts.has(key) && failedAttempts.size >= MAX_FAILED_ATTEMPTS_ENTRIES) {
+    pruneFailedAttempts(now);
+  }
+
+  const record = failedAttempts.get(key) || { count: 0, lockedUntil: 0, lastAttemptAt: now };
   record.count += 1;
+  record.lastAttemptAt = now;
 
   if (record.count >= MAX_ATTEMPTS) {
     record.lockedUntil = now + LOCKOUT_DURATION_MS;
@@ -243,13 +292,9 @@ export async function changeUserPassword(
   }
 
   const user = stored[index];
-  let matches = false;
-
-  if (user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$')) {
-    matches = bcrypt.compareSync(currentPasswordInput, user.hash);
-  } else {
-    matches = currentPasswordInput === user.hash;
-  }
+  const isBcrypt =
+    user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$');
+  const matches = isBcrypt ? await bcrypt.compare(currentPasswordInput, user.hash) : false;
 
   if (!matches) {
     return { success: false, error: 'Current password does not match.' };
@@ -433,15 +478,10 @@ export async function authenticateCredentials(
     return { success: false, error: 'Invalid username or password.' };
   }
 
-  let matches = false;
-
-  // Check if hash is a valid bcrypt format
-  if (user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$')) {
-    matches = bcrypt.compareSync(passwordInput, user.hash);
-  } else {
-    // If plaintext was configured directly
-    matches = passwordInput === user.hash;
-  }
+  // Check if hash is a valid bcrypt format; never fall back to plaintext comparison
+  const isBcrypt =
+    user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$');
+  const matches = isBcrypt ? await bcrypt.compare(passwordInput, user.hash) : false;
 
   if (!matches) {
     return { success: false, error: 'Invalid username or password.' };
