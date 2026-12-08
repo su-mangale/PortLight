@@ -241,13 +241,23 @@ function writeStoredClustersDisk(records: StoredClusterRecord[]): { diskOk: bool
   cache.lastClusterSync = Date.now();
   try {
     ensureStoreDir();
-    fs.writeFileSync(STORE_FILE, JSON.stringify(records, null, 2), 'utf-8');
+    const tmpFile = `${STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tmpFile, STORE_FILE);
     return { diskOk: true };
   } catch (err: any) {
     const diskError = err?.message || String(err);
     console.error('[ClusterVault] Failed to write store file to disk:', diskError);
     return { diskOk: false, diskError };
   }
+}
+
+let vaultWriteChain: Promise<unknown> = Promise.resolve();
+
+function withVaultWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = vaultWriteChain.then(fn, fn);
+  vaultWriteChain = next.catch(() => undefined);
+  return next;
 }
 
 function writeStoredClusters(records: StoredClusterRecord[]): void {
@@ -469,11 +479,13 @@ export async function saveClusterToVault(
       updatedAt: now,
     };
 
-    const existing = await syncClustersFromKubeSecret().catch(() => readStoredClusters());
-    const baseList = existing.length > 0 ? existing : readStoredClusters();
-    const updated = baseList.filter((c) => c.id !== clusterId);
-    updated.push(newRecord);
-    const vaultWrite = await writeStoredClustersAsync(updated);
+    const vaultWrite = await withVaultWriteLock(async () => {
+      const existing = await syncClustersFromKubeSecret().catch(() => readStoredClusters());
+      const baseList = existing.length > 0 ? existing : readStoredClusters();
+      const updated = baseList.filter((c) => c.id !== clusterId);
+      updated.push(newRecord);
+      return writeStoredClustersAsync(updated);
+    });
 
     if (!vaultWrite.diskOk && !vaultWrite.kubeSecretOk) {
       return {
@@ -530,14 +542,16 @@ export function deleteClusterFromVault(id: string): boolean {
 }
 
 export async function deleteClusterFromVaultAsync(id: string): Promise<boolean> {
-  await syncClustersFromKubeSecret().catch(() => []);
-  const existing = readStoredClusters();
-  const filtered = existing.filter((c) => c.id !== id);
-  if (filtered.length !== existing.length) {
-    await writeStoredClustersAsync(filtered);
-    return true;
-  }
-  return false;
+  return withVaultWriteLock(async () => {
+    await syncClustersFromKubeSecret().catch(() => []);
+    const existing = readStoredClusters();
+    const filtered = existing.filter((c) => c.id !== id);
+    if (filtered.length !== existing.length) {
+      await writeStoredClustersAsync(filtered);
+      return true;
+    }
+    return false;
+  });
 }
 
 /**

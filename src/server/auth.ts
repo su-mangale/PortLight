@@ -36,7 +36,17 @@ const globalForAuthCache = globalThis as typeof globalThis & {
     cachedUsers: StoredUser[] | null;
     lastUsersSync: number;
   };
+  __portlightUsersWriteQueue?: Promise<void>;
 };
+
+function withUsersWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = globalForAuthCache.__portlightUsersWriteQueue ?? Promise.resolve();
+  let release!: () => void;
+  globalForAuthCache.__portlightUsersWriteQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(() => release());
+}
 
 function getUsersCache() {
   if (!globalForAuthCache.__portlightAuthUsersCache) {
@@ -284,33 +294,35 @@ export async function changeUserPassword(
     return { success: false, error: 'New password must be at least 6 characters long.' };
   }
 
-  const stored = readStoredUsers();
-  const index = stored.findIndex((u) => u.username.toLowerCase() === username.toLowerCase());
+  return withUsersWriteLock(async () => {
+    const stored = [...readStoredUsers()];
+    const index = stored.findIndex((u) => u.username.toLowerCase() === username.toLowerCase());
 
-  if (index === -1) {
-    return { success: false, error: 'User account not found.' };
-  }
+    if (index === -1) {
+      return { success: false, error: 'User account not found.' };
+    }
 
-  const user = stored[index];
-  const isBcrypt =
-    user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$');
-  const matches = isBcrypt ? await bcrypt.compare(currentPasswordInput, user.hash) : false;
+    const user = stored[index];
+    const isBcrypt =
+      user.hash.startsWith('$2a$') || user.hash.startsWith('$2b$') || user.hash.startsWith('$2y$');
+    const matches = isBcrypt ? await bcrypt.compare(currentPasswordInput, user.hash) : false;
 
-  if (!matches) {
-    return { success: false, error: 'Current password does not match.' };
-  }
+    if (!matches) {
+      return { success: false, error: 'Current password does not match.' };
+    }
 
-  // Hash new password with bcrypt (cost 10)
-  const salt = bcrypt.genSaltSync(10);
-  const newHash = bcrypt.hashSync(newPasswordInput, salt);
+    // Hash new password with bcrypt (cost 10)
+    const salt = bcrypt.genSaltSync(10);
+    const newHash = bcrypt.hashSync(newPasswordInput, salt);
 
-  stored[index] = {
-    ...user,
-    hash: newHash,
-  };
+    stored[index] = {
+      ...user,
+      hash: newHash,
+    };
 
-  writeStoredUsers(stored);
-  return { success: true };
+    writeStoredUsers(stored);
+    return { success: true };
+  });
 }
 
 /**
@@ -339,36 +351,38 @@ export async function createNewUser(payload: {
     return { success: false, error: 'Password must be at least 6 characters.' };
   }
 
-  const stored = readStoredUsers();
-  const exists = stored.some((u) => u.username.toLowerCase() === username.toLowerCase());
+  return withUsersWriteLock(async () => {
+    const stored = [...readStoredUsers()];
+    const exists = stored.some((u) => u.username.toLowerCase() === username.toLowerCase());
 
-  if (exists) {
-    return { success: false, error: `User "${username}" already exists.` };
-  }
+    if (exists) {
+      return { success: false, error: `User "${username}" already exists.` };
+    }
 
-  const salt = bcrypt.genSaltSync(10);
-  const hash = bcrypt.hashSync(password, salt);
+    const salt = bcrypt.genSaltSync(10);
+    const hash = bcrypt.hashSync(password, salt);
 
-  const newUser: StoredUser = {
-    username,
-    hash,
-    role,
-    displayName,
-    createdAt: new Date().toISOString(),
-  };
+    const newUser: StoredUser = {
+      username,
+      hash,
+      role,
+      displayName,
+      createdAt: new Date().toISOString(),
+    };
 
-  stored.push(newUser);
-  writeStoredUsers(stored);
+    stored.push(newUser);
+    writeStoredUsers(stored);
 
-  return {
-    success: true,
-    user: {
-      username: newUser.username,
-      role: newUser.role,
-      displayName: newUser.displayName,
-      createdAt: newUser.createdAt,
-    },
-  };
+    return {
+      success: true,
+      user: {
+        username: newUser.username,
+        role: newUser.role,
+        displayName: newUser.displayName,
+        createdAt: newUser.createdAt,
+      },
+    };
+  });
 }
 
 /**
@@ -383,53 +397,55 @@ export async function updateUserCredentials(
   },
   requestingUser?: { username: string; role: string }
 ): Promise<{ success: boolean; user?: SanitizedUser; error?: string }> {
-  const stored = readStoredUsers();
-  const index = stored.findIndex((u) => u.username.toLowerCase() === targetUsername.toLowerCase());
+  return withUsersWriteLock(async () => {
+    const stored = [...readStoredUsers()];
+    const index = stored.findIndex((u) => u.username.toLowerCase() === targetUsername.toLowerCase());
 
-  if (index === -1) {
-    return { success: false, error: 'User not found.' };
-  }
-
-  const user = stored[index];
-
-  // Role modification rules
-  if (payload.role && payload.role !== user.role) {
-    if (requestingUser && requestingUser.role !== 'admin') {
-      return { success: false, error: 'Only administrators can change user roles.' };
+    if (index === -1) {
+      return { success: false, error: 'User not found.' };
     }
-    if (user.role === 'admin' && payload.role !== 'admin') {
-      const adminCount = stored.filter((u) => u.role === 'admin').length;
-      if (adminCount <= 1) {
-        return { success: false, error: 'Cannot demote the only remaining administrator.' };
+
+    const user = { ...stored[index] };
+
+    // Role modification rules
+    if (payload.role && payload.role !== user.role) {
+      if (requestingUser && requestingUser.role !== 'admin') {
+        return { success: false, error: 'Only administrators can change user roles.' };
       }
+      if (user.role === 'admin' && payload.role !== 'admin') {
+        const adminCount = stored.filter((u) => u.role === 'admin').length;
+        if (adminCount <= 1) {
+          return { success: false, error: 'Cannot demote the only remaining administrator.' };
+        }
+      }
+      user.role = payload.role;
     }
-    user.role = payload.role;
-  }
 
-  if (payload.displayName !== undefined) {
-    user.displayName = payload.displayName.trim() || user.username;
-  }
-
-  if (payload.password && payload.password.trim().length > 0) {
-    if (payload.password.length < 6) {
-      return { success: false, error: 'New password must be at least 6 characters.' };
+    if (payload.displayName !== undefined) {
+      user.displayName = payload.displayName.trim() || user.username;
     }
-    const salt = bcrypt.genSaltSync(10);
-    user.hash = bcrypt.hashSync(payload.password, salt);
-  }
 
-  stored[index] = user;
-  writeStoredUsers(stored);
+    if (payload.password && payload.password.trim().length > 0) {
+      if (payload.password.length < 6) {
+        return { success: false, error: 'New password must be at least 6 characters.' };
+      }
+      const salt = bcrypt.genSaltSync(10);
+      user.hash = bcrypt.hashSync(payload.password, salt);
+    }
 
-  return {
-    success: true,
-    user: {
-      username: user.username,
-      role: user.role,
-      displayName: user.displayName,
-      createdAt: user.createdAt,
-    },
-  };
+    stored[index] = user;
+    writeStoredUsers(stored);
+
+    return {
+      success: true,
+      user: {
+        username: user.username,
+        role: user.role,
+        displayName: user.displayName,
+        createdAt: user.createdAt,
+      },
+    };
+  });
 }
 
 /**
@@ -443,25 +459,27 @@ export async function deleteUser(
     return { success: false, error: 'You cannot delete your own active account.' };
   }
 
-  const stored = readStoredUsers();
-  const target = stored.find((u) => u.username.toLowerCase() === targetUsername.toLowerCase());
+  return withUsersWriteLock(async () => {
+    const stored = readStoredUsers();
+    const target = stored.find((u) => u.username.toLowerCase() === targetUsername.toLowerCase());
 
-  if (!target) {
-    return { success: false, error: 'User not found.' };
-  }
-
-  // Prevent deleting the last admin
-  if (target.role === 'admin') {
-    const adminCount = stored.filter((u) => u.role === 'admin').length;
-    if (adminCount <= 1) {
-      return { success: false, error: 'Cannot delete the only remaining administrator account.' };
+    if (!target) {
+      return { success: false, error: 'User not found.' };
     }
-  }
 
-  const filtered = stored.filter((u) => u.username.toLowerCase() !== targetUsername.toLowerCase());
-  writeStoredUsers(filtered);
+    // Prevent deleting the last admin
+    if (target.role === 'admin') {
+      const adminCount = stored.filter((u) => u.role === 'admin').length;
+      if (adminCount <= 1) {
+        return { success: false, error: 'Cannot delete the only remaining administrator account.' };
+      }
+    }
 
-  return { success: true };
+    const filtered = stored.filter((u) => u.username.toLowerCase() !== targetUsername.toLowerCase());
+    writeStoredUsers(filtered);
+
+    return { success: true };
+  });
 }
 
 /**
