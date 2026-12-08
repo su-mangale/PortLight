@@ -18,7 +18,7 @@ spec:
       serviceAccountName: portlight
       containers:
         - name: portlight
-          image: ghcr.io/su-mangale/portlight:20261203T033541Z-sha-ddc7686 # {"$imagepolicy": "portlight-system:portlight"}
+          image: ghcr.io/su-mangale/portlight:20261208T182316Z-sha-e495875 # {"$imagepolicy": "portlight-system:portlight"}
           imagePullPolicy: Always
           ports:
             - containerPort: 3000
