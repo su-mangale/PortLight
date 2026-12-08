@@ -24,6 +24,37 @@ function getSafeCallbackPath(rawCallback: string | null): string {
   return '/clusters';
 }
 
+function withSecurityHeaders(res: NextResponse): NextResponse {
+  res.headers.set('X-Frame-Options', 'DENY');
+  res.headers.set('X-Content-Type-Options', 'nosniff');
+  res.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.headers.set('Content-Security-Policy', "frame-ancestors 'none'");
+  return res;
+}
+
+function isAllowedApiOrigin(req: NextRequest): boolean {
+  const origin = req.headers.get('origin');
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host;
+    if (originHost === req.nextUrl.host) return true;
+    const extraOrigins = (process.env.PORTLIGHT_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return extraOrigins.some((allowed) => {
+      try {
+        return new URL(allowed).host === originHost;
+      } catch {
+        return allowed === originHost;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
@@ -38,6 +69,17 @@ export async function middleware(req: NextRequest) {
     return NextResponse.next();
   }
 
+  // CSRF Origin check for state-changing API requests
+  if (
+    pathname.startsWith('/api/') &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+    !isAllowedApiOrigin(req)
+  ) {
+    return withSecurityHeaders(
+      NextResponse.json({ error: 'Forbidden: cross-origin request rejected.' }, { status: 403 })
+    );
+  }
+
   // 2. Extract and verify session token from HTTP-only cookie
   const token = req.cookies.get(AUTH_COOKIE_NAME)?.value;
   const user = token ? await verifySessionToken(token) : null;
@@ -50,33 +92,35 @@ export async function middleware(req: NextRequest) {
       const callbackUrl = getSafeCallbackPath(req.nextUrl.searchParams.get('callbackUrl'));
       const targetUrl = new URL(callbackUrl, req.url);
       if (targetUrl.origin !== req.nextUrl.origin) {
-        return NextResponse.redirect(new URL('/clusters', req.url));
+        return withSecurityHeaders(NextResponse.redirect(new URL('/clusters', req.url)));
       }
-      return NextResponse.redirect(targetUrl);
+      return withSecurityHeaders(NextResponse.redirect(targetUrl));
     }
-    return NextResponse.next();
+    return withSecurityHeaders(NextResponse.next());
   }
 
   // 4. Public auth API routes
   if (PUBLIC_API_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
     console.info(`[Portlight][API] ${new Date().toISOString()} ${req.method} ${sanitizeLogValue(pathname)} user=${sanitizeLogValue(user?.username || 'anonymous')}`);
-    return NextResponse.next();
+    return withSecurityHeaders(NextResponse.next());
   }
 
   // 5. If not authenticated:
   if (!user) {
     // For API calls, return 401 Unauthorized JSON
     if (pathname.startsWith('/api/')) {
-      return NextResponse.json(
-        { error: 'Unauthorized. Please sign in to Portlight.' },
-        { status: 401 }
+      return withSecurityHeaders(
+        NextResponse.json(
+          { error: 'Unauthorized. Please sign in to Portlight.' },
+          { status: 401 }
+        )
       );
     }
 
     // For web pages, redirect to /login with target callbackUrl
     const loginUrl = new URL('/login', req.url);
     loginUrl.searchParams.set('callbackUrl', req.nextUrl.pathname + req.nextUrl.search);
-    return NextResponse.redirect(loginUrl);
+    return withSecurityHeaders(NextResponse.redirect(loginUrl));
   }
 
   // 6. Authenticated: Log interactive UI API mutations/diagnostics & attach user identity headers
@@ -96,11 +140,13 @@ export async function middleware(req: NextRequest) {
     requestHeaders.set('x-user-display-name', user.displayName);
   }
 
-  return NextResponse.next({
-    request: {
-      headers: requestHeaders,
-    },
-  });
+  return withSecurityHeaders(
+    NextResponse.next({
+      request: {
+        headers: requestHeaders,
+      },
+    })
+  );
 }
 
 export const config = {

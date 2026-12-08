@@ -17,7 +17,12 @@ function parseCookies(header?: string): Record<string, string> {
     const parts = cookie.split('=');
     const name = parts.shift()?.trim();
     if (name) {
-      list[name] = decodeURIComponent(parts.join('='));
+      const rawVal = parts.join('=');
+      try {
+        list[name] = decodeURIComponent(rawVal);
+      } catch {
+        list[name] = rawVal;
+      }
     }
   });
   return list;
@@ -30,7 +35,7 @@ export function attachTerminalWebSocket(server: http.Server): void {
   isAttached = true;
   (server as any).__portlightTerminalWsAttached = true;
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   _wssInstance = wss;
 
   const originalEmit = server.emit;
@@ -70,7 +75,19 @@ function isAllowedWsOrigin(req: http.IncomingMessage): boolean {
   }
 
   const hostHeader = req.headers.host;
-  return Boolean(hostHeader && originUrl.host === hostHeader);
+  if (!hostHeader || originUrl.host !== hostHeader) {
+    return false;
+  }
+
+  const forwardedProto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+      : '';
+  const isTls = forwardedProto
+    ? forwardedProto === 'https'
+    : Boolean((req.socket as { encrypted?: boolean }).encrypted);
+  const expectedProtocol = isTls ? 'https:' : 'http:';
+  return originUrl.protocol === expectedProtocol;
 }
 
 async function handleUpgrade(

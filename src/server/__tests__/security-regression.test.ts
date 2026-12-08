@@ -542,4 +542,182 @@ describe('Security Regression Suite', () => {
       assert.ok(workflow.includes('type=raw,value=${{ steps.prep.outputs.tag }}'));
     });
   });
+
+  describe('Pass-2 Security Regression Suite', () => {
+    it('requires currentPassword on PATCH /api/users/[username] for self-service password change', async () => {
+      const gAuth = globalThis as typeof globalThis & {
+        __portlightAuthUsersCache?: unknown;
+      };
+      gAuth.__portlightAuthUsersCache = undefined;
+      fs.mkdirSync(portlightDir, { recursive: true, mode: 0o700 });
+      const opHash = bcrypt.hashSync('old-operator-pw', 10);
+      fs.writeFileSync(
+        usersFile,
+        JSON.stringify([{ username: 'op-self', hash: opHash, role: 'operator' }], null, 2),
+        'utf-8'
+      );
+
+      const { NextRequest } = await import('next/server.js');
+      const { AUTH_COOKIE_NAME, createSessionToken } = await import('../jwt');
+      const userByIdRoute = await import('../../app/api/users/[username]/route');
+
+      const opToken = await createSessionToken({ username: 'op-self', role: 'operator' });
+      const headers = {
+        cookie: `${AUTH_COOKIE_NAME}=${opToken}`,
+        'content-type': 'application/json',
+      };
+      const ctx = { params: Promise.resolve({ username: 'op-self' }) };
+
+      // Missing currentPassword -> 400
+      const missingRes = await userByIdRoute.PATCH(
+        new NextRequest('http://localhost:3000/api/users/op-self', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ password: 'new-operator-pw' }),
+        }),
+        ctx
+      );
+      assert.equal(missingRes.status, 400);
+
+      // Wrong currentPassword -> 403
+      const wrongRes = await userByIdRoute.PATCH(
+        new NextRequest('http://localhost:3000/api/users/op-self', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ currentPassword: 'wrong-pw', password: 'new-operator-pw' }),
+        }),
+        ctx
+      );
+      assert.equal(wrongRes.status, 403);
+
+      // Valid currentPassword -> 200
+      const okRes = await userByIdRoute.PATCH(
+        new NextRequest('http://localhost:3000/api/users/op-self', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ currentPassword: 'old-operator-pw', password: 'new-operator-pw' }),
+        }),
+        ctx
+      );
+      assert.equal(okRes.status, 200);
+    });
+
+    it('sets security headers and blocks cross-origin state-changing API requests in middleware', async () => {
+      const { NextRequest } = await import('next/server.js');
+      const { middleware } = await import('../../middleware');
+      const { AUTH_COOKIE_NAME, createSessionToken } = await import('../jwt');
+
+      const token = await createSessionToken({ username: 'alice', role: 'admin' });
+
+      // Cross-origin POST -> 403
+      const csrfReq = new NextRequest('http://localhost:3000/api/clusters/connect', {
+        method: 'POST',
+        headers: {
+          cookie: `${AUTH_COOKIE_NAME}=${token}`,
+          origin: 'https://evil.example',
+        },
+      });
+      const csrfRes = await middleware(csrfReq);
+      assert.equal(csrfRes.status, 403);
+      assert.equal(csrfRes.headers.get('X-Frame-Options'), 'DENY');
+      assert.equal(csrfRes.headers.get('X-Content-Type-Options'), 'nosniff');
+      assert.equal(csrfRes.headers.get('Content-Security-Policy'), "frame-ancestors 'none'");
+
+      // Same-origin POST -> allowed (200 next) with security headers
+      const sameOriginReq = new NextRequest('http://localhost:3000/api/clusters/connect', {
+        method: 'POST',
+        headers: {
+          cookie: `${AUTH_COOKIE_NAME}=${token}`,
+          origin: 'http://localhost:3000',
+        },
+      });
+      const sameOriginRes = await middleware(sameOriginReq);
+      assert.equal(sameOriginRes.status, 200);
+      assert.equal(sameOriginRes.headers.get('X-Frame-Options'), 'DENY');
+    });
+
+    it('blocks viewer on test-connection, clone-preview, export-yaml, helmreleases values, audit, and AI settings GET', async () => {
+      const { NextRequest } = await import('next/server.js');
+      const { AUTH_COOKIE_NAME, createSessionToken } = await import('../jwt');
+      const testConnRoute = await import('../../app/api/clusters/test-connection/route');
+      const resourceRoute = await import('../../app/api/clusters/[id]/[...resource]/route');
+      const aiSettingsRoute = await import('../../app/api/settings/ai/route');
+
+      const viewerToken = await createSessionToken({ username: 'viewer1', role: 'viewer' });
+      const headers = { cookie: `${AUTH_COOKIE_NAME}=${viewerToken}` };
+
+      const unauthTestConn = await testConnRoute.POST(
+        new NextRequest('http://localhost:3000/api/clusters/test-connection', {
+          method: 'POST',
+          body: JSON.stringify({ method: 'kubeconfig', kubeconfigRaw: 'test' }),
+        })
+      );
+      assert.equal(unauthTestConn.status, 401);
+
+      const viewerTestConn = await testConnRoute.POST(
+        new NextRequest('http://localhost:3000/api/clusters/test-connection', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ method: 'kubeconfig', kubeconfigRaw: 'test' }),
+        })
+      );
+      assert.equal(viewerTestConn.status, 403);
+
+      const viewerPaths: string[][] = [
+        ['namespaces', 'default', 'clone-preview'],
+        ['namespaces', 'default', 'export-yaml'],
+        ['helmreleases', 'my-release', 'values'],
+        ['audit'],
+      ];
+      for (const resource of viewerPaths) {
+        const res = await resourceRoute.GET(
+          new NextRequest(`http://localhost:3000/api/clusters/default/${resource.join('/')}`, { headers }),
+          { params: Promise.resolve({ id: 'default', resource }) }
+        );
+        assert.equal(res.status, 403, `Expected 403 for viewer on ${resource.join('/')}`);
+      }
+
+      const aiRes = await aiSettingsRoute.GET(
+        new NextRequest('http://localhost:3000/api/settings/ai', { headers })
+      );
+      assert.equal(aiRes.status, 403);
+    });
+
+    it('validates async DNS SSRF, redirect:error in ai-diagnostics, K8s selector/tailLines guards, WS scheme/maxPayload, and deploy hardening', async () => {
+      const { resolveAndValidateOutboundUrl } = await import('../ssrf-guard');
+      await assert.rejects(() => resolveAndValidateOutboundUrl('https://localhost/v1/models'));
+      await assert.rejects(() => resolveAndValidateOutboundUrl('https://169.254.169.254/latest'));
+
+      const aiSource = fs.readFileSync(
+        path.join(process.cwd(), 'src/server/ai-diagnostics.ts'),
+        'utf-8'
+      );
+      assert.ok(aiSource.includes('resolveAndValidateOutboundUrl'));
+      assert.ok(aiSource.includes("redirect: 'error'"));
+
+      const k8sSource = fs.readFileSync(
+        path.join(process.cwd(), 'src/server/k8s-client.ts'),
+        'utf-8'
+      );
+      assert.ok(k8sSource.includes('clampTailLines'));
+      assert.ok(k8sSource.includes('assertValidK8sName'));
+
+      const wsSource = fs.readFileSync(
+        path.join(process.cwd(), 'src/server/terminal-ws.ts'),
+        'utf-8'
+      );
+      assert.ok(wsSource.includes('maxPayload: 1024 * 1024'));
+      assert.ok(wsSource.includes('expectedProto'));
+
+      const deployYaml = fs.readFileSync(
+        path.join(process.cwd(), 'deploy/portlight.yaml'),
+        'utf-8'
+      );
+      assert.ok(deployYaml.includes('runAsNonRoot: true'));
+      assert.ok(deployYaml.includes('allowPrivilegeEscalation: false'));
+      assert.ok(deployYaml.includes('RuntimeDefault'));
+      assert.ok(deployYaml.includes('readinessProbe:'));
+      assert.ok(deployYaml.includes('livenessProbe:'));
+    });
+  });
 });

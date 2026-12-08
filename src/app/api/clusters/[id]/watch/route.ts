@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { evaluateClusterHealth, fetchEvents } from '@/server/k8s-client';
+import { AUTH_COOKIE_NAME, verifySessionToken } from '@/server/jwt';
 
 export const dynamic = 'force-dynamic';
 
@@ -7,6 +8,21 @@ export async function GET(
   req: NextRequest,
   props: { params: Promise<{ id: string }> }
 ) {
+  const token = req.cookies.get(AUTH_COOKIE_NAME)?.value;
+  if (!token) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  const session = await verifySessionToken(token);
+  if (!session) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
   const { id: clusterId } = await props.params;
 
   let isAlive = true;

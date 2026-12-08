@@ -1,3 +1,4 @@
+import dns from 'dns/promises';
 import net from 'net';
 
 export interface ValidateOutboundUrlOptions {
@@ -85,6 +86,59 @@ function checkIpv4Bytes(
   }
 }
 
+function validateIpAddress(ip: string, allowPrivate: boolean, rawHost: string): void {
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    checkIpv4Bytes(v4, allowPrivate, rawHost);
+    return;
+  }
+
+  const v6 = parseIpv6Groups(ip);
+  if (v6) {
+    const isAllZero = v6.every((g) => g === 0);
+    const isLinkLocal = (v6[0] & 0xffc0) === 0xfe80; // fe80::/10
+    if (isAllZero || isLinkLocal) {
+      throw new Error(`Outbound URL blocked: "${rawHost}" is in a restricted IPv6 range.`);
+    }
+
+    // Check IPv4-mapped IPv6 (::ffff:0:0/96)
+    const isIpv4Mapped =
+      v6[0] === 0 &&
+      v6[1] === 0 &&
+      v6[2] === 0 &&
+      v6[3] === 0 &&
+      v6[4] === 0 &&
+      v6[5] === 0xffff;
+
+    if (isIpv4Mapped) {
+      const mappedV4: [number, number, number, number] = [
+        (v6[6] >> 8) & 0xff,
+        v6[6] & 0xff,
+        (v6[7] >> 8) & 0xff,
+        v6[7] & 0xff,
+      ];
+      checkIpv4Bytes(mappedV4, allowPrivate, rawHost);
+      return;
+    }
+
+    if (!allowPrivate) {
+      const isLoopback =
+        v6[0] === 0 &&
+        v6[1] === 0 &&
+        v6[2] === 0 &&
+        v6[3] === 0 &&
+        v6[4] === 0 &&
+        v6[5] === 0 &&
+        v6[6] === 0 &&
+        v6[7] === 1;
+      const isUla = (v6[0] & 0xfe00) === 0xfc00; // fc00::/7
+      if (isLoopback || isUla) {
+        throw new Error(`Outbound URL blocked: "${rawHost}" is a private or loopback IPv6 address.`);
+      }
+    }
+  }
+}
+
 /**
  * Strictly validates an outbound HTTP/HTTPS URL against SSRF targets.
  * - Requires `https:` (or `http:` only if `allowHttp` is true).
@@ -137,55 +191,38 @@ export function validateOutboundUrl(
     throw new Error(`Outbound URL blocked: "${hostname}" is a loopback hostname.`);
   }
 
-  const v4 = parseIpv4(hostname);
-  if (v4) {
-    checkIpv4Bytes(v4, allowPrivate, hostname);
+  validateIpAddress(hostname, allowPrivate, hostname);
+  return parsed;
+}
+
+/**
+ * Resolves the target hostname via DNS and validates every resolved IP address
+ * against the same SSRF rules as `validateOutboundUrl` to prevent DNS rebinding
+ * or public domain names resolving to cloud metadata / private IP ranges.
+ */
+export async function resolveAndValidateOutboundUrl(
+  rawUrl: string,
+  options: ValidateOutboundUrlOptions = {}
+): Promise<URL> {
+  const parsed = validateOutboundUrl(rawUrl, options);
+  let hostname = parsed.hostname.toLowerCase();
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    hostname = hostname.slice(1, -1);
+  }
+  hostname = hostname.replace(/\.+$/, '');
+
+  if (net.isIP(hostname) !== 0) {
     return parsed;
   }
 
-  const v6 = parseIpv6Groups(hostname);
-  if (v6) {
-    const isAllZero = v6.every((g) => g === 0);
-    const isLinkLocal = (v6[0] & 0xffc0) === 0xfe80; // fe80::/10
-    if (isAllZero || isLinkLocal) {
-      throw new Error(`Outbound URL blocked: "${hostname}" is in a restricted IPv6 range.`);
-    }
+  const allowPrivate = Boolean(options.allowPrivate);
+  const records = await dns.lookup(hostname, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error(`Outbound URL blocked: "${hostname}" did not resolve to any IP address.`);
+  }
 
-    // Check IPv4-mapped IPv6 (::ffff:0:0/96)
-    const isIpv4Mapped =
-      v6[0] === 0 &&
-      v6[1] === 0 &&
-      v6[2] === 0 &&
-      v6[3] === 0 &&
-      v6[4] === 0 &&
-      v6[5] === 0xffff;
-
-    if (isIpv4Mapped) {
-      const mappedV4: [number, number, number, number] = [
-        (v6[6] >> 8) & 0xff,
-        v6[6] & 0xff,
-        (v6[7] >> 8) & 0xff,
-        v6[7] & 0xff,
-      ];
-      checkIpv4Bytes(mappedV4, allowPrivate, hostname);
-      return parsed;
-    }
-
-    if (!allowPrivate) {
-      const isLoopback =
-        v6[0] === 0 &&
-        v6[1] === 0 &&
-        v6[2] === 0 &&
-        v6[3] === 0 &&
-        v6[4] === 0 &&
-        v6[5] === 0 &&
-        v6[6] === 0 &&
-        v6[7] === 1;
-      const isUla = (v6[0] & 0xfe00) === 0xfc00; // fc00::/7
-      if (isLoopback || isUla) {
-        throw new Error(`Outbound URL blocked: "${hostname}" is a private or loopback IPv6 address.`);
-      }
-    }
+  for (const record of records) {
+    validateIpAddress(record.address, allowPrivate, `${hostname} (${record.address})`);
   }
 
   return parsed;

@@ -54,6 +54,12 @@ export async function GET(req: NextRequest) {
   if (!user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
+  if (user.role === 'viewer') {
+    return NextResponse.json(
+      { error: 'Forbidden: viewers cannot access AI provider configuration.' },
+      { status: 403 }
+    );
+  }
   const settings = await getSanitizedAiSettings();
   return NextResponse.json(settings);
 }

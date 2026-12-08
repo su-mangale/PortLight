@@ -131,7 +131,10 @@ export async function GET(
     const container = url.searchParams.get('container') || undefined;
     const previous = url.searchParams.get('previous') === 'true';
     const tailLinesStr = url.searchParams.get('tailLines');
-    const tailLines = tailLinesStr ? parseInt(tailLinesStr, 10) : 200;
+    const parsedTailLines = tailLinesStr ? parseInt(tailLinesStr, 10) : 200;
+    const tailLines = Number.isFinite(parsedTailLines)
+      ? Math.max(1, Math.min(10000, parsedTailLines))
+      : 200;
     const sinceSecondsStr = url.searchParams.get('sinceSeconds');
     const sinceSeconds = sinceSecondsStr ? parseInt(sinceSecondsStr, 10) : undefined;
 
@@ -168,6 +171,16 @@ export async function GET(
     }
 
     if (segment0 === 'audit') {
+      const session = await extractSession(req);
+      if (!session) {
+        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+      if (session.role === 'viewer') {
+        return NextResponse.json(
+          { error: 'Forbidden: viewer role cannot access audit logs.' },
+          { status: 403 }
+        );
+      }
       const logs = await getAuditLogs(clusterId);
       return NextResponse.json(logs);
     }
@@ -199,11 +212,31 @@ export async function GET(
     // 1. Namespaces
     if (segment0 === 'namespaces') {
       if (resource.length >= 3 && resource[2] === 'clone-preview') {
+        const session = await extractSession(req);
+        if (!session) {
+          return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+        if (session.role === 'viewer') {
+          return NextResponse.json(
+            { error: 'Forbidden: viewer role cannot access namespace clone previews.' },
+            { status: 403 }
+          );
+        }
         const nsName = resource[1];
         const preview = await fetchNamespaceClonePreview(clusterId, nsName);
         return NextResponse.json(preview);
       }
       if (resource.length >= 3 && (resource[2] === 'export-yaml' || resource[2] === 'export')) {
+        const session = await extractSession(req);
+        if (!session) {
+          return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+        if (session.role === 'viewer') {
+          return NextResponse.json(
+            { error: 'Forbidden: viewer role cannot export namespace YAML.' },
+            { status: 403 }
+          );
+        }
         const nsName = resource[1];
         const yaml = await exportSanitizedNamespaceYaml(clusterId, nsName);
         return NextResponse.json({ yaml });
@@ -329,6 +362,16 @@ export async function GET(
         return NextResponse.json(catalog);
       }
       if (resource.length >= 3 && resource[2] === 'values') {
+        const session = await extractSession(req);
+        if (!session) {
+          return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+        if (session.role === 'viewer') {
+          return NextResponse.json(
+            { error: 'Forbidden: viewer role cannot read Helm release values.' },
+            { status: 403 }
+          );
+        }
         const name = resource[1];
         const values = await fetchHelmReleaseValues(clusterId, name, namespace || 'default');
         return NextResponse.json({ values });
@@ -514,8 +557,9 @@ export async function GET(
     }
 
     return NextResponse.json({ error: `Unhandled resource path: ${resource.join('/')}` }, { status: 404 });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster Resource GET API] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
@@ -938,13 +982,9 @@ export async function POST(
     }
 
     return NextResponse.json({ error: `Unhandled operation for: ${resource.join('/')}` }, { status: 404 });
-  } catch (err: any) {
-    const detail =
-      (typeof err?.body === 'object' && err?.body?.message) ||
-      (typeof err?.message === 'string' && err.message.trim() && err.message.trim().toLowerCase() !== 'error'
-        ? err.message
-        : String(err || 'Internal server error'));
-    return NextResponse.json({ error: detail, message: detail }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster Resource POST API] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
@@ -992,8 +1032,9 @@ export async function PUT(
     }
 
     return NextResponse.json({ error: `Unhandled PUT path: ${resource.join('/')}` }, { status: 404 });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster Resource PUT API] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
 
@@ -1088,7 +1129,8 @@ export async function DELETE(
     }
 
     return NextResponse.json({ error: `Unhandled DELETE path: ${resource.join('/')}` }, { status: 404 });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err) {
+    console.error('[Cluster Resource DELETE API] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

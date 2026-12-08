@@ -19,7 +19,7 @@ import {
   getClusterApiClients,
 } from './k8s-client';
 import { readKubeSecretKey, writeKubeSecretKey } from './k8s-secret-vault';
-import { validateOutboundUrl } from './ssrf-guard';
+import { resolveAndValidateOutboundUrl } from './ssrf-guard';
 
 const VAULT_DIR = path.join(process.cwd(), '.portlight');
 const LOCAL_AI_CONFIG_PATH = path.join(VAULT_DIR, 'ai-config.json');
@@ -141,14 +141,14 @@ function getDerivedKey(): Buffer {
   return globalAiVaultState.__portlightAiVaultKey;
 }
 
-function validateAiEndpointUrl(rawUrl: string, provider: AiProviderType): string {
+async function validateAiEndpointUrl(rawUrl: string, provider: AiProviderType): Promise<string> {
   const providerStr = provider as string;
   const allowPrivate =
     providerStr === 'ollama' || process.env.PORTLIGHT_ALLOW_PRIVATE_ENDPOINTS === 'true';
   const allowHttp =
     providerStr === 'ollama' ||
     (provider === 'openai-compatible' && process.env.PORTLIGHT_ALLOW_PRIVATE_ENDPOINTS === 'true');
-  const parsed = validateOutboundUrl(rawUrl, { allowPrivate, allowHttp });
+  const parsed = await resolveAndValidateOutboundUrl(rawUrl, { allowPrivate, allowHttp });
   return parsed.toString().replace(/\/+$/, '');
 }
 
@@ -285,7 +285,7 @@ export async function saveAiSettings(input: SaveAiSettingsInput): Promise<AiDiag
   }
 
   const rawBaseUrl = input.baseUrl !== undefined ? input.baseUrl.trim() : existing?.baseUrl || '';
-  const validatedBaseUrl = rawBaseUrl ? validateAiEndpointUrl(rawBaseUrl, provider) : '';
+  const validatedBaseUrl = rawBaseUrl ? await validateAiEndpointUrl(rawBaseUrl, provider) : '';
 
   const next: StoredAiConfig = {
     enabled: true,
@@ -449,7 +449,7 @@ async function invokeLlmRaw(
       if (!rawBaseUrl) {
         throw new Error('Base URL is required for OpenAI-Compatible endpoints.');
       }
-      const baseUrl = validateAiEndpointUrl(rawBaseUrl, cfg.provider);
+      const baseUrl = await validateAiEndpointUrl(rawBaseUrl, cfg.provider);
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -470,6 +470,7 @@ async function invokeLlmRaw(
         method: 'POST',
         headers,
         signal: controller.signal,
+        redirect: 'error',
         body: JSON.stringify({
           model: cfg.model,
           ...(!isReasoningModel ? { temperature: isPing ? 0 : 0.1 } : {}),
@@ -509,7 +510,7 @@ async function invokeLlmRaw(
     }
 
     if (cfg.provider === 'anthropic') {
-      const endpoint = validateAiEndpointUrl(
+      const endpoint = await validateAiEndpointUrl(
         (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
         cfg.provider
       );
@@ -522,6 +523,7 @@ async function invokeLlmRaw(
       const res = await fetch(`${endpoint}/v1/messages`, {
         method: 'POST',
         signal: controller.signal,
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': cfg.apiKey,
@@ -564,7 +566,7 @@ async function invokeLlmRaw(
 
     // Google Gemini API
     const modelId = cfg.model.replace(/^models\//, '');
-    const endpointBase = validateAiEndpointUrl(
+    const endpointBase = await validateAiEndpointUrl(
       (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
       cfg.provider
     );
@@ -579,6 +581,7 @@ async function invokeLlmRaw(
       {
         method: 'POST',
         signal: controller.signal,
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...(isPing ? {} : { systemInstruction: { parts: [{ text: systemPrompt }] } }),
@@ -695,7 +698,7 @@ async function invokeLlmChatRaw(
       if (!rawBaseUrl) {
         throw new Error('Base URL is required for OpenAI-Compatible endpoints.');
       }
-      const baseUrl = validateAiEndpointUrl(rawBaseUrl, cfg.provider);
+      const baseUrl = await validateAiEndpointUrl(rawBaseUrl, cfg.provider);
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
@@ -712,6 +715,7 @@ async function invokeLlmChatRaw(
         method: 'POST',
         headers,
         signal: controller.signal,
+        redirect: 'error',
         body: JSON.stringify({
           model: cfg.model,
           ...(!isReasoningModel ? { temperature: 0.2 } : {}),
@@ -735,7 +739,7 @@ async function invokeLlmChatRaw(
     }
 
     if (cfg.provider === 'anthropic') {
-      const endpoint = validateAiEndpointUrl(
+      const endpoint = await validateAiEndpointUrl(
         (cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
         cfg.provider
       );
@@ -748,6 +752,7 @@ async function invokeLlmChatRaw(
       const res = await fetch(`${endpoint}/v1/messages`, {
         method: 'POST',
         signal: controller.signal,
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': cfg.apiKey,
@@ -778,7 +783,7 @@ async function invokeLlmChatRaw(
 
     // Google Gemini API
     const modelId = cfg.model.replace(/^models\//, '');
-    const endpointBase = validateAiEndpointUrl(
+    const endpointBase = await validateAiEndpointUrl(
       (cfg.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
       cfg.provider
     );
@@ -793,6 +798,7 @@ async function invokeLlmChatRaw(
       {
         method: 'POST',
         signal: controller.signal,
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -915,14 +921,14 @@ export async function listProviderModels(input: {
     }
 
     if (input.provider === 'gemini') {
-      const endpointBase = validateAiEndpointUrl(
+      const endpointBase = await validateAiEndpointUrl(
         (input.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, ''),
         input.provider
       );
       logAi('info', 'models.list.start', { provider: 'gemini', host: getSafeHost(endpointBase) });
       const res = await fetch(
         `${endpointBase}/v1beta/models?key=${encodeURIComponent(resolvedKey)}&pageSize=100`,
-        { signal: controller.signal }
+        { signal: controller.signal, redirect: 'error' }
       );
       const json: any = await res.json().catch(() => ({}));
       const latencyMs = Date.now() - startedAt;
@@ -971,13 +977,14 @@ export async function listProviderModels(input: {
     }
 
     if (input.provider === 'anthropic') {
-      const endpointBase = validateAiEndpointUrl(
+      const endpointBase = await validateAiEndpointUrl(
         (input.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, ''),
         input.provider
       );
       logAi('info', 'models.list.start', { provider: 'anthropic', host: getSafeHost(endpointBase) });
       const res = await fetch(`${endpointBase}/v1/models?limit=100`, {
         signal: controller.signal,
+        redirect: 'error',
         headers: {
           'x-api-key': resolvedKey,
           'anthropic-version': '2023-06-01',
@@ -1014,7 +1021,7 @@ export async function listProviderModels(input: {
         error: 'Base URL is required for OpenAI-Compatible endpoints.',
       };
     }
-    const endpointBase = validateAiEndpointUrl(rawEndpointBase, input.provider);
+    const endpointBase = await validateAiEndpointUrl(rawEndpointBase, input.provider);
 
     logAi('info', 'models.list.start', { provider: input.provider, host: getSafeHost(endpointBase) });
     const headers: Record<string, string> = {};
@@ -1024,6 +1031,7 @@ export async function listProviderModels(input: {
 
     const res = await fetch(`${endpointBase}/models`, {
       signal: controller.signal,
+      redirect: 'error',
       headers,
     });
     const json: any = await res.json().catch(() => ({}));
